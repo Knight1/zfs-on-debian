@@ -397,7 +397,8 @@ function check_rpool_compatibility {
   if [[ ! -r "$compatibility_dir/$c_rpool_compatibility" ]]; then
     echo "Error: unknown root pool feature set '$c_rpool_compatibility'!"
     echo "Available sets in $compatibility_dir:"
-    find "$compatibility_dir" -maxdepth 1 -type f -printf '  %f\n' | sort
+    # No -type filter: a good half of the sets are symlinks (openzfs-2.3-linux -> openzfs-2.3).
+    find "$compatibility_dir" -mindepth 1 -maxdepth 1 -printf '  %f\n' | sort
     echo "Pick one with RPOOL_COMPATIBILITY=<set>, or disable the restriction with RPOOL_COMPATIBILITY=off"
     return 1
   fi
