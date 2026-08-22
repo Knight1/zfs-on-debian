@@ -318,6 +318,29 @@ c_install_log=$c_log_dir/install.log
 c_lsb_release_log=$c_log_dir/lsb_release.log
 c_disks_log=$c_log_dir/disks.log
 c_efimode_enabled="$(if [[ -d /sys/firmware/efi/efivars ]]; then echo 1; else echo 0; fi)"
+# Target architecture of the server, detected from the running rescue system.
+# Debian package suffixes (linux-image-<arch>, grub-efi-<arch>) and the
+# debootstrap --arch option all use the dpkg architecture name.
+c_architecture="${ARCHITECTURE:-$(
+  if arch=$(dpkg --print-architecture 2> /dev/null) && [[ -n $arch ]]; then
+    echo "$arch"
+  else
+    case "$(uname -m)" in
+      x86_64)        echo amd64 ;;
+      aarch64|arm64) echo arm64 ;;
+      *)             uname -m ;;
+    esac
+  fi
+)}"
+# GRUB EFI target (grub-install --target) and package suffix (grub-efi-<arch>)
+# for the detected architecture; empty when the architecture is not supported.
+c_grub_efi_target="$(
+  case "$c_architecture" in
+    amd64) echo x86_64-efi ;;
+    arm64) echo arm64-efi ;;
+    *)     echo "" ;;
+  esac
+)"
 
 # --begin-- debian distribution related functions
 # Constants (can be overridden by environment variables)
@@ -476,6 +499,15 @@ function check_prerequisites {
   fi
   if [[ ! -r /root/.ssh/authorized_keys ]]; then
     echo "SSH pubkey file is absent, please add it to the rescue system setting, then reboot into rescue system and run the script"
+    exit 1
+  fi
+  if [[ -z $c_grub_efi_target ]]; then
+    echo "Unsupported architecture: '$c_architecture' (supported: amd64, arm64)!"
+    echo "Override the detection with ARCHITECTURE=<arch> if this is wrong."
+    exit 1
+  fi
+  if (( c_efimode_enabled == 0 )) && [[ $c_architecture != "amd64" ]]; then
+    echo "Legacy BIOS boot is only supported on amd64; '$c_architecture' requires an EFI system!"
     exit 1
   fi
   if ! dpkg-query --showformat="\${Status}" -W dialog 2> /dev/null | grep -q "install ok installed"; then
@@ -1156,7 +1188,7 @@ if ! command -v debootstrap >/dev/null 2>&1; then
   apt install -y debootstrap
 fi
 
-debootstrap --arch=amd64 "$c_debian_version" "$c_zfs_mount_dir" "$c_deb_packages_repo"
+debootstrap --arch="$c_architecture" "$c_debian_version" "$c_zfs_mount_dir" "$c_deb_packages_repo"
 zfs set devices=off "$v_rpool_name"
 echo "======= setting up the network =========="
 echo "$v_hostname" > $c_zfs_mount_dir/etc/hostname
@@ -1290,7 +1322,7 @@ chroot_execute "dpkg-reconfigure tzdata -f noninteractive"
 
 echo "======= installing latest kernel============="
 # linux-headers-generic linux-image-generic
-chroot_execute "apt install --yes linux-image${v_kernel_variant}-amd64 linux-headers${v_kernel_variant}-amd64 dpkg-dev"
+chroot_execute "apt install --yes linux-image${v_kernel_variant}-$c_architecture linux-headers${v_kernel_variant}-$c_architecture dpkg-dev"
 
 echo "======= installing aux packages =========="
 #chroot_execute "apt install --yes man wget curl software-properties-common nano htop gnupg"
@@ -1361,7 +1393,7 @@ chmod +x "$c_zfs_mount_dir/etc/initramfs-tools/scripts/local-top/zfs-import-${v_
 
 echo "======= setting up grub =========="
 if (( c_efimode_enabled == 1 )); then
-  chroot_execute "apt install --yes grub-efi-amd64"
+  chroot_execute "apt install --yes grub-efi-$c_architecture"
 else
   chroot_execute "echo 'grub-pc grub-pc/install_devices_empty   boolean true' | debconf-set-selections"
   chroot_execute "apt install --yes grub-legacy"
@@ -1370,7 +1402,7 @@ fi
 
 if (( c_efimode_enabled == 1 )); then
   #chroot_execute grub-probe /boot
-  chroot_execute grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=debian --recheck
+  chroot_execute "grub-install --target=$c_grub_efi_target --efi-directory=/boot/efi --bootloader-id=debian --recheck"
 else
   for disk in ${v_selected_disks[@]}; do
     chroot_execute "grub-install --recheck $disk"
