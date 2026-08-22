@@ -14,7 +14,14 @@ shopt -s inherit_errexit
 
 mkdir -p /opt/shellcheck
 
-wget -qO- https://github.com/koalaman/shellcheck/releases/download/stable/shellcheck-stable.linux.x86_64.tar.xz \
+# Release assets are named after the machine architecture, so the runner can be amd64 or arm64.
+case "$(uname -m)" in
+  x86_64)        c_shellcheck_arch=x86_64 ;;
+  aarch64|arm64) c_shellcheck_arch=aarch64 ;;
+  *)             echo "Unsupported CI architecture: $(uname -m)!"; exit 1 ;;
+esac
+
+wget -qO- "https://github.com/koalaman/shellcheck/releases/download/stable/shellcheck-stable.linux.$c_shellcheck_arch.tar.xz" \
   | tar xJv -O shellcheck-stable/shellcheck \
   > /opt/shellcheck/shellcheck
 
