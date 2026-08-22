@@ -326,6 +326,19 @@ c_debian_version=${DEBIAN_VERSION:-trixie}
 # Mirror repositories - can use 163 mirror: http://mirrors.163.com/debian
 c_deb_packages_repo=${DEB_PACKAGES_REPO:-https://deb.debian.org/debian}
 c_deb_security_repo=${DEB_SECURITY_REPO:-https://deb.debian.org/debian-security}
+# Feature set of the root pool, see zpool-features(7). The rescue system usually ships a newer ZFS
+# than the target release (GRML tracks sid: zfs 2.4, while Debian trixie has zfs 2.3), and a pool
+# with features the target doesn't know cannot be imported by its initramfs, which lands the first
+# boot in the initramfs shell. Pinning the pool to the feature set of the target's ZFS keeps it
+# importable, and the property stays on the pool, so a later 'zpool upgrade' can't break it either.
+# The value is a file name in /usr/share/zfs/compatibility.d, or 'off' (all features)/'legacy' (none).
+c_rpool_compatibility=${RPOOL_COMPATIBILITY:-$(
+  case "$c_debian_version" in
+    bookworm) echo openzfs-2.1-linux ;; # Debian 12, zfs 2.1.x
+    trixie)   echo openzfs-2.3 ;;       # Debian 13, zfs 2.3.x
+    *)        echo openzfs-2.3 ;;       # newer releases ship at least zfs 2.3
+  esac
+)}
 
 ## --begin-- 1. host part
 function setup_host_apt_sources {
@@ -370,6 +383,26 @@ function install_host_zfs {
     echo "Please upgrade your host system or use a newer rescue system"
     return 1
   fi
+}
+
+function check_rpool_compatibility {
+  # Must run after install_host_zfs, since the feature sets are shipped with the ZFS packages.
+  local compatibility_dir=/usr/share/zfs/compatibility.d
+
+  if [[ $c_rpool_compatibility == "off" || $c_rpool_compatibility == "legacy" ]]; then
+    echo "Root pool feature set: $c_rpool_compatibility"
+    return 0
+  fi
+
+  if [[ ! -r "$compatibility_dir/$c_rpool_compatibility" ]]; then
+    echo "Error: unknown root pool feature set '$c_rpool_compatibility'!"
+    echo "Available sets in $compatibility_dir:"
+    find "$compatibility_dir" -maxdepth 1 -type f -printf '  %f\n' | sort
+    echo "Pick one with RPOOL_COMPATIBILITY=<set>, or disable the restriction with RPOOL_COMPATIBILITY=off"
+    return 1
+  fi
+
+  echo "Root pool feature set: $c_rpool_compatibility (importable by the zfs in Debian $c_debian_version)"
 }
 ## --end-- 1. host part
 ## --begin-- 2. target part
@@ -934,6 +967,9 @@ install_host_zfs || {
   exit 1
 }
 
+# Before anything destructive happens, so a wrong feature set doesn't cost a wiped disk.
+check_rpool_compatibility || exit 1
+
 echo "======= partitioning the disk =========="
 
   if [[ $v_free_tail_space -eq 0 ]]; then
@@ -1026,6 +1062,12 @@ mkdir -p $c_zfs_mount_dir
 echo "Mount directory prepared"
 
   encryption_options=()
+  # The pool tweaks are user-editable, so don't pass a second -o compatibility if one is in there.
+  rpool_compatibility_option=(-o "compatibility=$c_rpool_compatibility")
+  if [[ $v_rpool_tweaks == *compatibility=* ]]; then
+    echo "Root pool tweaks already carry a compatibility feature set, keeping it"
+    rpool_compatibility_option=()
+  fi
   rpool_disks_partitions=()
   bpool_disks_partitions=()
   efi_disks_partitions=()
@@ -1088,6 +1130,7 @@ echo -n "$v_passphrase" | zpool create \
   $v_rpool_tweaks \
   -m none \
   -o cachefile=/etc/zpool.cache \
+  "${rpool_compatibility_option[@]}" \
   "${encryption_options[@]}" \
   -O mountpoint=none -R $c_zfs_mount_dir -f \
   $v_rpool_name $pools_mirror_option "${rpool_disks_partitions[@]}"
