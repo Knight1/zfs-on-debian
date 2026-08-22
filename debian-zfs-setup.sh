@@ -278,6 +278,7 @@ v_bpool_name=
 v_bpool_tweaks=
 v_rpool_name=
 v_rpool_tweaks=
+v_rpool_compatibility=       # feature set, determined from the zfs version of the target release
 declare -a v_selected_disks
 v_swap_size=                 # integer
 v_free_tail_space=           # integer
@@ -332,11 +333,25 @@ c_deb_security_repo=${DEB_SECURITY_REPO:-https://deb.debian.org/debian-security}
 # boot in the initramfs shell. Pinning the pool to the feature set of the target's ZFS keeps it
 # importable, and the property stays on the pool, so a later 'zpool upgrade' can't break it either.
 # The value is a file name in /usr/share/zfs/compatibility.d, or 'off' (all features)/'legacy' (none).
-c_rpool_compatibility=${RPOOL_COMPATIBILITY:-$(
+# The set is normally derived from the zfs version the target release ships (see
+# determine_rpool_compatibility); this map is only the fallback for when that lookup can't run.
+c_default_rpool_compatibility=$(
   case "$c_debian_version" in
     bookworm) echo openzfs-2.1-linux ;; # Debian 12, zfs 2.1.x
     trixie)   echo openzfs-2.3 ;;       # Debian 13, zfs 2.3.x
     *)        echo openzfs-2.3 ;;       # newer releases ship at least zfs 2.3
+  esac
+)
+# Same for the boot pool, except that here GRUB is the limiting reader, not the target's ZFS. The
+# plain 'grub2' set is a symlink to the newest one the *rescue* system knows (grub2-2.12 currently),
+# so pin the set of the GRUB the target actually ships: grub2-2.06 excludes extensible_dataset and
+# everything depending on it, because GRUB before v2.12 cannot detect a boot pool that has a top
+# level snapshot when that feature is enabled.
+c_bpool_compatibility=${BPOOL_COMPATIBILITY:-$(
+  case "$c_debian_version" in
+    bookworm) echo grub2-2.06 ;;        # Debian 12, GRUB 2.06
+    trixie)   echo grub2-2.12 ;;        # Debian 13, GRUB 2.12
+    *)        echo grub2-2.12 ;;        # newer releases ship at least GRUB 2.12
   esac
 )}
 
@@ -385,25 +400,95 @@ function install_host_zfs {
   fi
 }
 
-function check_rpool_compatibility {
-  # Must run after install_host_zfs, since the feature sets are shipped with the ZFS packages.
-  local compatibility_dir=/usr/share/zfs/compatibility.d
+function target_zfs_version {
+  # Prints the major.minor of the zfs version the target release ships, e.g. '2.3'. The pools are
+  # created before debootstrap, so there is no chroot to ask yet and the package index has to
+  # answer it. zfs lives in contrib, whose index is small; main is only tried as a fallback.
+  # Note this deliberately looks at the plain suite, not at backports or the experimental repo:
+  # a set that is too conservative still imports, one that is too new does not.
+  local component index_url version
 
-  if [[ $c_rpool_compatibility == "off" || $c_rpool_compatibility == "legacy" ]]; then
-    echo "Root pool feature set: $c_rpool_compatibility"
+  for component in contrib main; do
+    index_url="${c_deb_packages_repo%/}/dists/$c_debian_version/$component/binary-$(dpkg --print-architecture)/Packages.gz"
+
+    # Without 'exit' in awk: closing the pipe early makes pipefail report the whole pipeline failed.
+    version=$(wget -qO- "$index_url" | gzip -dc | awk '
+      /^Package: / { package = $2 }
+      /^Version: / && package == "zfsutils-linux" && version == "" { version = $2 }
+      END { if (version != "") print version }
+    ') || continue
+
+    # '2.3.2-2', or '1:2.3.2-2' when the package ever grows an epoch
+    if [[ $version =~ ^([0-9]+:)?([0-9]+\.[0-9]+) ]]; then
+      echo "${BASH_REMATCH[2]}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+function newest_openzfs_compatibility_set {
+  # Prints the newest feature set in compatibility.d that a zfs of the given major.minor can read,
+  # walking down until one is found, so a host that is older than the target still gets a set it
+  # can actually enable.
+  local target_version=$1
+  local compatibility_dir=/usr/share/zfs/compatibility.d
+  local major=${target_version%%.*} minor=${target_version##*.} candidate
+
+  while (( minor >= 0 )); do
+    # 2.2 and later ship a single file for all platforms, 2.0 and 2.1 are split per platform.
+    for candidate in "openzfs-$major.$minor" "openzfs-$major.$minor-linux"; do
+      if [[ -r "$compatibility_dir/$candidate" ]]; then
+        echo "$candidate"
+        return 0
+      fi
+    done
+    minor=$(( minor - 1 ))
+  done
+
+  return 1
+}
+
+function determine_rpool_compatibility {
+  local target_version
+
+  if [[ -n ${RPOOL_COMPATIBILITY:-} ]]; then
+    v_rpool_compatibility=$RPOOL_COMPATIBILITY
+    echo "Root pool feature set pinned to '$v_rpool_compatibility' by RPOOL_COMPATIBILITY"
     return 0
   fi
 
-  if [[ ! -r "$compatibility_dir/$c_rpool_compatibility" ]]; then
-    echo "Error: unknown root pool feature set '$c_rpool_compatibility'!"
+  if target_version=$(target_zfs_version) && v_rpool_compatibility=$(newest_openzfs_compatibility_set "$target_version"); then
+    echo "Debian $c_debian_version ships zfs $target_version"
+    return 0
+  fi
+
+  v_rpool_compatibility=$c_default_rpool_compatibility
+  echo "Warning: could not determine a feature set from the zfs version of Debian $c_debian_version, falling back to the built-in default"
+}
+
+function check_pool_compatibility {
+  # Must run after install_host_zfs, since the feature sets are shipped with the ZFS packages.
+  # Usage: check_pool_compatibility <pool description> <feature set> <override variable>
+  local pool_description=$1 compatibility=$2 override_variable=$3
+  local compatibility_dir=/usr/share/zfs/compatibility.d
+
+  if [[ $compatibility == "off" || $compatibility == "legacy" ]]; then
+    echo "$pool_description pool feature set: $compatibility"
+    return 0
+  fi
+
+  if [[ ! -r "$compatibility_dir/$compatibility" ]]; then
+    echo "Error: unknown $pool_description pool feature set '$compatibility'!"
     echo "Available sets in $compatibility_dir:"
     # No -type filter: a good half of the sets are symlinks (openzfs-2.3-linux -> openzfs-2.3).
     find "$compatibility_dir" -mindepth 1 -maxdepth 1 -printf '  %f\n' | sort
-    echo "Pick one with RPOOL_COMPATIBILITY=<set>, or disable the restriction with RPOOL_COMPATIBILITY=off"
+    echo "Pick one with $override_variable=<set>, or disable the restriction with $override_variable=off"
     return 1
   fi
 
-  echo "Root pool feature set: $c_rpool_compatibility (importable by the zfs in Debian $c_debian_version)"
+  echo "$pool_description pool feature set: $compatibility (matching Debian $c_debian_version)"
 }
 ## --end-- 1. host part
 ## --begin-- 2. target part
@@ -969,7 +1054,9 @@ install_host_zfs || {
 }
 
 # Before anything destructive happens, so a wrong feature set doesn't cost a wiped disk.
-check_rpool_compatibility || exit 1
+determine_rpool_compatibility
+check_pool_compatibility "Root" "$v_rpool_compatibility" RPOOL_COMPATIBILITY || exit 1
+check_pool_compatibility "Boot" "$c_bpool_compatibility" BPOOL_COMPATIBILITY || exit 1
 
 echo "======= partitioning the disk =========="
 
@@ -1064,10 +1151,15 @@ echo "Mount directory prepared"
 
   encryption_options=()
   # The pool tweaks are user-editable, so don't pass a second -o compatibility if one is in there.
-  rpool_compatibility_option=(-o "compatibility=$c_rpool_compatibility")
+  rpool_compatibility_option=(-o "compatibility=$v_rpool_compatibility")
   if [[ $v_rpool_tweaks == *compatibility=* ]]; then
     echo "Root pool tweaks already carry a compatibility feature set, keeping it"
     rpool_compatibility_option=()
+  fi
+  bpool_compatibility_option=(-o "compatibility=$c_bpool_compatibility")
+  if [[ $v_bpool_tweaks == *compatibility=* ]]; then
+    echo "Boot pool tweaks already carry a compatibility feature set, keeping it"
+    bpool_compatibility_option=()
   fi
   rpool_disks_partitions=()
   bpool_disks_partitions=()
@@ -1109,7 +1201,7 @@ zpool create \
   $v_bpool_tweaks \
   -m none \
   -o cachefile=/etc/zpool.cache \
-  -o compatibility=grub2 \
+  "${bpool_compatibility_option[@]}" \
   -O mountpoint=none -R $c_zfs_mount_dir -f \
   $v_bpool_name $pools_mirror_option "${bpool_disks_partitions[@]}"
 
